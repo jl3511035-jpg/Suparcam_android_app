@@ -1,0 +1,127 @@
+# Sync a GitHub Release to Cloudflare R2 for mainland downloads.
+#
+# This file is release infrastructure. It does not contain app source.
+# Trigger: a published Release, or a manual run that syncs the latest Release.
+#
+# One-time setup (secrets stay in GitHub Actions, not in the repo):
+# 1. Create an R2 bucket (location: automatic or Asia-Pacific).
+#    Public access uses a custom domain only. Do not use r2.dev.
+# 2. Attach dl.suparcam.com with a Cloudflare partial (CNAME) setup.
+#    Leave suparcam.com on Vercel. Do not enable Cloudflare China Network.
+# 3. Create an R2 S3 API token that can read and write objects in this bucket only.
+# 4. Repository secrets:
+#      R2_ACCOUNT_ID
+#      R2_ACCESS_KEY_ID
+#      R2_SECRET_ACCESS_KEY
+#      R2_BUCKET
+#      R2_PUBLIC_BASE=https://dl.suparcam.com
+# 5. On Vercel, set these public URLs (mainland falls back to GitHub until the APK URL is set):
+#      ANDROID_APK_R2_URL=https://dl.suparcam.com/android/Suparcam.apk
+#      ANDROID_R2_VERSION_URL=https://dl.suparcam.com/android/version.json
+#
+# The Release must include both Suparcam.apk and version.json. A missing asset fails the job.
+# Uploaded keys:
+#   android/Suparcam.apk
+#   android/version.json          (original fields plus apkUrl and sizeBytes)
+#   android/releases/<tag>/Suparcam.apk
+
+name: Sync release to R2
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to sync. Leave empty to use the latest release.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_EC2_METADATA_DISABLED: "true"
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
+      R2_PUBLIC_BASE: ${{ secrets.R2_PUBLIC_BASE }}
+    steps:
+      - name: Require R2 secrets
+        run: |
+          set -eu
+          test -n "$R2_ACCOUNT_ID"
+          test -n "$R2_BUCKET"
+          test -n "$R2_PUBLIC_BASE"
+          test -n "$AWS_ACCESS_KEY_ID"
+          test -n "$AWS_SECRET_ACCESS_KEY"
+
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          if [ -n "$RELEASE_TAG" ]; then
+            tag="$RELEASE_TAG"
+          elif [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
+          fi
+          case "$tag" in
+            ""|*..*|*/*|*\\*)
+              echo "Refusing unsafe release tag" >&2
+              exit 1
+              ;;
+          esac
+          mkdir -p dist
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "Suparcam.apk" --pattern "version.json" --dir dist
+          test -s dist/Suparcam.apk
+          test -s dist/version.json
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Add apkUrl and sizeBytes to version.json
+        run: |
+          set -eu
+          python3 - << 'PY'
+          import json, os
+          base = os.environ["R2_PUBLIC_BASE"].strip().rstrip("/")
+          apk_path = "dist/Suparcam.apk"
+          with open("dist/version.json", encoding="utf-8") as handle:
+              data = json.load(handle)
+          if not isinstance(data, dict) or int(data.get("versionCode") or 0) <= 0:
+              raise SystemExit("version.json is missing a positive versionCode")
+          data["apkUrl"] = f"{base}/android/Suparcam.apk"
+          data["sizeBytes"] = os.path.getsize(apk_path)
+          with open("dist/version.json", "w", encoding="utf-8") as handle:
+              json.dump(data, handle, ensure_ascii=False, indent=2)
+              handle.write("\n")
+          PY
+
+      - name: Upload to R2
+        run: |
+          set -eu
+          python3 -m pip install --quiet "awscli==1.36.40"
+          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          aws s3 cp dist/Suparcam.apk "s3://${R2_BUCKET}/android/Suparcam.apk" \
+            --endpoint-url "$endpoint" \
+            --content-type "application/vnd.android.package-archive" \
+            --cache-control "public, max-age=60" \
+            --only-show-errors
+          aws s3 cp dist/version.json "s3://${R2_BUCKET}/android/version.json" \
+            --endpoint-url "$endpoint" \
+            --content-type "application/json; charset=utf-8" \
+            --cache-control "public, max-age=60" \
+            --only-show-errors
+          aws s3 cp dist/Suparcam.apk "s3://${R2_BUCKET}/android/releases/${TAG}/Suparcam.apk" \
+            --endpoint-url "$endpoint" \
+            --content-type "application/vnd.android.package-archive" \
+            --cache-control "public, max-age=60" \
+            --only-show-errors
